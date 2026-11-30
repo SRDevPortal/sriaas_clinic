@@ -952,6 +952,10 @@ def _create_billing_drafts_from_encounter(doc):
     #     setattr(si, "sr_item_total_price", actual_total_price)
 
 
+    from sriaas_clinic.api.billing_address import set_encounter_invoice_address
+
+    set_encounter_invoice_address(doc, si)
+
     # Taxes & totals
     _set_tax_template_by_state(si, customer)
     _apply_company_tax_template(si)

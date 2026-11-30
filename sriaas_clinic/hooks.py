@@ -41,6 +41,7 @@ permission_query_conditions = {
 }
 
 has_permission = {
+    "Address": "sriaas_clinic.permissions.company_address.has_permission",
     "CRM Lead": "sriaas_clinic.api.crm_lead.access.crm_lead_has_permission",
 }
 
@@ -86,11 +87,15 @@ doc_events = {
         ],
     },
     "Address": {
+        "on_trash": ["sriaas_clinic.permissions.company_address.guard"],
+        "before_rename": ["sriaas_clinic.permissions.company_address.before_rename"],
         "before_validate": [
+            "sriaas_clinic.permissions.company_address.guard",
             "sriaas_clinic.api.address.validate_state",
         ],
         "before_save": [
             "sriaas_clinic.api.address.ensure_address_has_customer_link",
+            "sriaas_clinic.permissions.company_address.guard",
         ],
     },
     "CRM Lead": {
@@ -141,6 +146,7 @@ doc_events = {
             "sriaas_clinic.api.s3.file_hooks.cleanup_payment_proof_removals",
         ],
         "before_submit": [
+            "sriaas_clinic.api.billing_address.validate_encounter",
             "sriaas_clinic.api.encounter_flow.handlers.validate_required_before_submit",
         ],
         "on_submit": [
@@ -175,6 +181,7 @@ doc_events = {
             "sriaas_clinic.api.gst_breakup.refresh_gst_breakup_on_save",
         ],
         "before_submit": [
+            "sriaas_clinic.api.billing_address.validate_sales_invoice",
             "sriaas_clinic.api.sales_invoice_guard.validate_sales_invoice_warehouse",
             "sriaas_clinic.api.sales_invoice_guard.validate_kit_total_vs_grand_total",
             "sriaas_clinic.api.compliance_barcode.validate_sales_invoice_compliance",
@@ -254,6 +261,7 @@ doc_events = {
 }
 
 doctype_js = {
+    "Address": ["public/js/company_address.js"],
     "Patient": [
         "public/js/patient_followup_marker.js",
         "public/js/patient_invoices.js",

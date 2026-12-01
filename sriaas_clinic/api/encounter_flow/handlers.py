@@ -821,6 +821,11 @@ def _create_billing_drafts_from_encounter(doc):
     if existing:
         return
 
+    # Validate before creating any invoice or payment documents.
+    from sriaas_clinic.api.encounter_flow.payment_guard import validate_billing_payments
+
+    validate_billing_payments(doc.get('enc_multi_payments') or [])
+
     # Build SI (DRAFT)
     customer = _get_or_create_customer_from_patient(doc)
     item_rows = _find_item_rows(doc)

@@ -133,6 +133,7 @@ def _create_draft_payment_entry(
     encounter_place=None,
     sales_type=None,
     delivery_type=None,
+    billing_name=None,
 ) -> str:
     """
     Create a draft Payment Entry (ignore_permissions) and return name.
@@ -147,10 +148,7 @@ def _create_draft_payment_entry(
         "party_type": "Customer",
         "party": customer,
         # set readable party_name so list view shows friendly name
-        "party_name": getattr(encounter, "patient_name", None) or (
-            frappe.db.get_value("Patient", encounter.get("patient"), "patient_name")
-            if encounter.get("patient") else None
-        ),
+        "party_name": encounter.get("patient_name") or billing_name,
         "paid_amount": amount,
         "received_amount": amount,
         "reference_no": reference_no,
@@ -187,7 +185,8 @@ def _create_draft_payment_entry(
         # non-fatal if meta lookup fails
         frappe.log("Failed to map encounter meta fields to Payment Entry (non-fatal)")
 
-    pe.set_missing_values()
+    # PaymentEntry.validate runs set_missing_values during insert. Calling
+    # it here too repeats balance queries when the account balance is zero.
     pe.flags.ignore_permissions = True
     pe.insert(ignore_permissions=True)
 
@@ -199,14 +198,13 @@ def _create_draft_payment_entry(
     return pe.name
 
 
-def _get_or_create_customer_from_patient(doc) -> str:
+def _billing_customer_and_name(doc):
     if not doc.get("patient"):
         frappe.throw("Patient is required on the Encounter to create billing documents.")
-    customer = frappe.db.get_value("Patient", doc.patient, "customer")
-    if customer:
-        return customer
-    patient_name = frappe.db.get_value("Patient", doc.patient, "patient_name") or doc.patient
-    return _ensure_customer(patient_name, doc.company)
+    patient = frappe.db.get_value("Patient", doc.patient, ["customer", "patient_name"], as_dict=True) or {}
+    name = patient.get("patient_name")
+    customer = patient.get("customer") or _ensure_customer(name or doc.patient, doc.company)
+    return customer, name
 
 
 def _ensure_customer(customer_name: str, company: str) -> str:
@@ -827,7 +825,7 @@ def _create_billing_drafts_from_encounter(doc):
     validate_billing_payments(doc.get('enc_multi_payments') or [])
 
     # Build SI (DRAFT)
-    customer = _get_or_create_customer_from_patient(doc)
+    customer, billing_name = _billing_customer_and_name(doc)
     item_rows = _find_item_rows(doc)
     if not item_rows:
         return  # no items → skip
@@ -845,7 +843,7 @@ def _create_billing_drafts_from_encounter(doc):
     if si_meta.has_field("patient") and doc.get("patient"):
         si.patient = doc.patient
         if si_meta.has_field("patient_name"):
-            si.patient_name = frappe.db.get_value("Patient", doc.patient, "patient_name")
+            si.patient_name = billing_name
 
     if si_meta.has_field(SI_F_SOURCE_ENCOUNTER):
         setattr(si, SI_F_SOURCE_ENCOUNTER, doc.name)
@@ -996,11 +994,7 @@ def _create_billing_drafts_from_encounter(doc):
 
     # --- CREATE DRAFT PAYMENT ENTRY PER enc_multi_payments ROW (one PE per row) ---
     pe_names = []
-    patient_name = None
-    try:
-        patient_name = frappe.db.get_value("Patient", doc.get("patient"), "patient_name") or getattr(doc, "patient_name", None) or getattr(doc, "patient", None)
-    except Exception:
-        patient_name = getattr(doc, "patient_name", None) or getattr(doc, "patient", None)
+    patient_name = billing_name or doc.get("patient_name") or doc.get("patient")
 
     for m in multi_rows:
         try:
@@ -1026,6 +1020,7 @@ def _create_billing_drafts_from_encounter(doc):
                 encounter_place=doc.get(F_ENCOUNTER_PLACE),
                 sales_type=doc.get(F_SALES_TYPE),
                 delivery_type=doc.get(F_DELIVERY_TYPE),
+                billing_name=billing_name,
             )
 
             if not pe_name:

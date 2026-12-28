@@ -77,6 +77,16 @@ class PendingPaymentProofTests(unittest.TestCase):
         self.remember()
         self.cache.set_value.assert_not_called()
 
+    def test_unsaved_encounter_never_loads_missing_parent(self):
+        self.file.attached_to_name = "new-patient-encounter-abc"
+        with patch.object(frappe, "conf", {}), patch.object(frappe, "get_all", return_value=[]):
+            self.remember()
+            self.cache.set_value.assert_not_called()
+            with self.assertRaises(frappe.PermissionError):
+                access.authorize_source("s3://synthetic/proof.pdf", "synthetic/proof.pdf",
+                    "test-bucket", "test-region", proofs.PARENT, self.file.attached_to_name)
+            frappe.get_doc.assert_not_called()
+
     def test_signer_checks_read_before_pending_preview(self):
         self.remember()
         with patch.object(frappe, "conf", {}), patch.object(frappe, "get_all", return_value=[]), patch.object(frappe, "get_meta", return_value=SimpleNamespace(istable=False)), patch.object(access, "references_attachment", return_value=False):

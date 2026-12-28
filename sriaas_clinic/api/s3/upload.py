@@ -1,4 +1,6 @@
 # sriaas_clinic/api/s3/upload.py
+from time import monotonic
+from .pending_proofs import is_new_encounter
 import mimetypes
 import re
 import os
@@ -63,13 +65,12 @@ def _get_company_abbr(file_doc):
     """
     company = None
 
-    if file_doc.attached_to_doctype and file_doc.attached_to_name:
+    parent = file_doc.attached_to_doctype
+    name = file_doc.attached_to_name
+    if parent and name and not is_new_encounter(parent, name):
         try:
-            parent = frappe.get_doc(
-                file_doc.attached_to_doctype,
-                file_doc.attached_to_name
-            )
-            company = getattr(parent, "company", None)
+            if frappe.db.has_column(parent, "company"):
+                company = frappe.db.get_value(parent, name, "company")
         except Exception:
             pass
 
@@ -116,7 +117,7 @@ def upload_file_to_s3(file_doc):
 
     logger = get_logger()
     public_profile = is_practitioner_image(file_doc)
-    s3 = get_s3_client(region=image_region()) if public_profile else get_s3_client()
+    s3 = get_s3_client(region=image_region() if public_profile else None, upload=True)
     bucket = image_bucket() if public_profile else get_bucket()
 
     # --------------------------------------------------
@@ -158,13 +159,12 @@ def upload_file_to_s3(file_doc):
             return None
 
         max_bytes = _get_max_upload_bytes()
-        if max_bytes:
-            file_size = os.path.getsize(local_path)
-            if file_size > max_bytes:
-                logger.error(
-                    f"S3_UPLOAD_TOO_LARGE | file={file_doc.name} | size={file_size} | max={max_bytes}"
-                )
-                return None
+        file_size = os.path.getsize(local_path)
+        if max_bytes and file_size > max_bytes:
+            logger.error(
+                f"S3_UPLOAD_TOO_LARGE | file={file_doc.name} | size={file_size} | max={max_bytes}"
+            )
+            return None
 
         # --------------------------------------------------
         # Content type
@@ -181,6 +181,7 @@ def upload_file_to_s3(file_doc):
         # --------------------------------------------------
         # Upload
         # --------------------------------------------------
+        started = monotonic()
         with open(local_path, "rb") as f:
             s3.put_object(
                 Bucket=bucket,
@@ -198,10 +199,14 @@ def upload_file_to_s3(file_doc):
                 }
             )
 
-        s3.head_object(Bucket=bucket, Key=key)
-
+        uploaded = monotonic()
+        metadata = s3.head_object(Bucket=bucket, Key=key)
+        if metadata.get("ContentLength") != file_size:
+            logger.error("S3_UPLOAD_SIZE_MISMATCH")
+            return None
         logger.info(
-            f"S3_UPLOAD_SUCCESS | file={file_doc.name} | key={key} | type={content_type}"
+            f"S3_UPLOAD_SUCCESS | file={file_doc.name} | put_ms={int((uploaded-started)*1000)}"
+            f" | head_ms={int((monotonic()-uploaded)*1000)}"
         )
 
         return key

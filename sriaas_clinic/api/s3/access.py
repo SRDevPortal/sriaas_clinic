@@ -65,6 +65,9 @@ def authorize_source(file_url, key, bucket, region, doctype=None, docname=None):
         if frappe.get_doc("File", row.name).has_permission("read"):
             return
     if doctype and docname:
+        from .pending_proofs import allows_preview, is_new_encounter
+        if is_new_encounter(doctype, docname):
+            raise frappe.PermissionError("Save the encounter before previewing this attachment.")
         meta = frappe.get_meta(doctype)
         if meta.istable:
             raise frappe.PermissionError("Use the parent record for attachment access.")
@@ -73,7 +76,6 @@ def authorize_source(file_url, key, bucket, region, doctype=None, docname=None):
         doc.apply_fieldlevel_read_permissions()
         if references_attachment(doc, aliases):
             return
-        from .pending_proofs import allows_preview
         if allows_preview(doc, key, bucket):
             return
     raise frappe.PermissionError("You cannot access this attachment.")

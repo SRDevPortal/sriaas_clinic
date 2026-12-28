@@ -34,6 +34,10 @@ def _fields_allowed():
     return True
 
 
+def is_new_encounter(doctype, name):
+    return doctype == PARENT and isinstance(name, str) and name.startswith("new-patient-encounter-")
+
+
 def remember_upload(file_doc, key, bucket):
     # Only the successful upload hook creates a receipt; this is not an RPC.
     if (
@@ -41,6 +45,7 @@ def remember_upload(file_doc, key, bucket):
         or file_doc.attached_to_doctype != PARENT
         or file_doc.attached_to_field != FIELD
         or not file_doc.attached_to_name
+        or is_new_encounter(file_doc.attached_to_doctype, file_doc.attached_to_name)
         or not key
         or not bucket
     ):

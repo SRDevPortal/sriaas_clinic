@@ -179,6 +179,24 @@ def _delete_payment_proof_file_docs(attached_to_name=None, file_url=None):
 # Hook: after_insert on File (Upload → S3 OR Local)
 # ==================================================
 
+def _cleanup_after_commit(path, original_url, original_stat):
+    def cleanup():
+        try:
+            if frappe.db.exists("File", {"file_url": original_url}):
+                return
+            current = os.stat(path)
+            if (os.path.samestat(current, original_stat)
+                    and current.st_size == original_stat.st_size
+                    and current.st_mtime_ns == original_stat.st_mtime_ns):
+                os.remove(path)
+        except FileNotFoundError:
+            pass
+        except Exception:
+            frappe.logger("sriaas_s3").warning("S3_LOCAL_CLEANUP_SKIPPED")
+
+    frappe.db.after_commit.add(cleanup)
+
+
 def handle_file_after_insert(doc, method=None):
 
     # --------------------------------------------------
@@ -232,6 +250,8 @@ def handle_file_after_insert(doc, method=None):
         # --------------------------------------------------
         # 2️⃣ Upload to S3
         # --------------------------------------------------
+        original_url = doc.file_url
+        original_stat = os.stat(local_path)
         key = upload_file_to_s3(doc)
         if not key:
             return
@@ -247,18 +267,10 @@ def handle_file_after_insert(doc, method=None):
         doc.db_set(values, update_modified=False)
 
         if _is_payment_proof_file(doc):
-            if local_path and os.path.exists(local_path):
-                os.remove(local_path)
-            _delete_file_doc_only(doc.name)
             from .pending_proofs import remember_upload
             remember_upload(doc, key, get_bucket())
-            return
-
-        # --------------------------------------------------
-        # 4️⃣ Delete local file
-        # --------------------------------------------------
-        if local_path and os.path.exists(local_path):
-            os.remove(local_path)
+            _delete_file_doc_only(doc.name)
+        _cleanup_after_commit(local_path, original_url, original_stat)
 
     except Exception:
         frappe.log_error(frappe.get_traceback(), "S3_UPLOAD_FAILED")

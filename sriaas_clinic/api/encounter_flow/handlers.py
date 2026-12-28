@@ -101,7 +101,7 @@ def _is_non_kit_item(item_code: Optional[str]) -> bool:
 
 
 def _valid_warehouse(wh_name: Optional[str], company: str) -> bool:
-    if not wh_name or not frappe.db.exists("Warehouse", wh_name):
+    if not wh_name or not company:
         return False
     return frappe.db.get_value("Warehouse", wh_name, "company") == company
 
@@ -251,13 +251,18 @@ def _resolve_encounter_warehouse(doc) -> str:
 
 
 def _sanitize_si_warehouses(si, company: str) -> None:
+    from functools import lru_cache
+
+    # Reuse lookups only within this invoice, never across companies or saves.
+    valid = lru_cache(maxsize=None)(_valid_warehouse)
+    is_stock = lru_cache(maxsize=None)(_is_stock_item)
     for row in si.items:
-        if not _is_stock_item(row.item_code):
+        if not is_stock(row.item_code):
             row.warehouse = None
-        elif not _valid_warehouse(row.warehouse, company):
+        elif not valid(row.warehouse, company):
             wh = frappe.db.get_value("Item Default", {"parent": row.item_code, "company": company}, "default_warehouse")
-            if not _valid_warehouse(wh, company):
-                wh = DEFAULT_FALLBACK_WAREHOUSE if (DEFAULT_FALLBACK_WAREHOUSE and _valid_warehouse(DEFAULT_FALLBACK_WAREHOUSE, company)) else None
+            if not valid(wh, company):
+                wh = DEFAULT_FALLBACK_WAREHOUSE if valid(DEFAULT_FALLBACK_WAREHOUSE, company) else None
             row.warehouse = wh
 
 
@@ -772,27 +777,21 @@ def validate_required_before_submit(doc, method):
 
 
 def _sync_payment_orchestrator_billing_result(row, sales_invoice, payment_entry, allocated_amount):
-    """Optionally link Encounter-created billing artifacts back to Payment Orchestrator."""
-    payment_intent = getattr(row, "mmp_payment_intent", None)
-    if not payment_intent:
+    """A referenced intent must be linked in the same submission transaction."""
+    intent = row.get("mmp_payment_intent")
+    if not intent:
         return
-
-    try:
-        if "payment_orchestrator" not in frappe.get_installed_apps():
-            return
-
-        sync = frappe.get_attr("payment_orchestrator.logic.link_encounter_billing_result")
-        sync(
-            payment_intent=payment_intent,
-            sales_invoice=sales_invoice,
-            payment_entry=payment_entry,
-            allocated_amount=allocated_amount,
-        )
-    except Exception:
-        frappe.log_error(
-            frappe.get_traceback(),
-            f"Payment Orchestrator back-sync failed for {payment_intent}",
-        )
+    if "payment_orchestrator" not in frappe.get_installed_apps():
+        frappe.throw("Payment Orchestrator is required to link this payment intent.")
+    sync = frappe.get_attr("payment_orchestrator.logic.link_encounter_billing_result")
+    result = sync(
+        payment_intent=intent,
+        sales_invoice=sales_invoice,
+        payment_entry=payment_entry,
+        allocated_amount=allocated_amount,
+    )
+    if not result or result.get("payment_entry") != payment_entry or result.get("sales_invoice") != sales_invoice:
+        frappe.throw("Could not link the payment intent to the draft invoice and payment.")
 
 
 def create_billing_on_submit(doc, method):
@@ -804,31 +803,41 @@ def create_billing_on_submit(doc, method):
     _create_billing_drafts_from_encounter(doc)
 
 
+def _has_encounter_invoice(encounter_name):
+    import re
+
+    # A populated link takes precedence over old remarks. Match the whole
+    # legacy identifier so ENC-1 cannot claim ENC-11, ENC-1-A or ENC-1_2.
+    pattern = "Patient Encounter: " + re.escape(encounter_name) + "([^[:alnum:]_-]|$)"
+    legacy = "remarks REGEXP %(pattern)s"
+    match = legacy
+    if frappe.get_meta("Sales Invoice").has_field(SI_F_SOURCE_ENCOUNTER):
+        match = f"""source_encounter = %(name)s OR
+            ((source_encounter IS NULL OR source_encounter = '') AND {legacy})"""
+    return bool(frappe.db.sql(
+        f"SELECT name FROM `tabSales Invoice` WHERE docstatus = 0 AND ({match}) LIMIT 1",
+        {"name": encounter_name, "pattern": pattern},
+    ))
+
+
 def _create_billing_drafts_from_encounter(doc):
-    """The old create_billing_on_save body, but callable from on_submit."""
-
-    # Don’t duplicate
-    if getattr(doc, "sales_invoice", None):
-        return
-    existing = frappe.get_all(
-        "Sales Invoice",
-        filters={"docstatus": 0, "remarks": ["like", f"%Patient Encounter: {doc.name}%"]},
-        pluck="name",
-        limit=1,
-    )
-    if existing:
-        return
-
-    # Validate before creating any invoice or payment documents.
+    """Frappe owns the transaction. Required billing failures must abort submit."""
     from sriaas_clinic.api.encounter_flow.payment_guard import validate_billing_payments
 
-    validate_billing_payments(doc.get('enc_multi_payments') or [])
+    paid_rows = [row for row in doc.get("enc_multi_payments") or []
+                 if flt(row.get("mmp_paid_amount")) > 0]
+    if doc.get("sales_invoice") or _has_encounter_invoice(doc.name):
+        if any(not row.get("mmp_payment_entry") for row in paid_rows):
+            frappe.throw("An invoice already exists with unlinked encounter payments. Reconcile it before submitting.")
+        return
 
-    # Build SI (DRAFT)
-    customer, billing_name = _billing_customer_and_name(doc)
+    validate_billing_payments(paid_rows)
     item_rows = _find_item_rows(doc)
     if not item_rows:
-        return  # no items → skip
+        if paid_rows:
+            frappe.throw("Add invoice items before submitting an encounter with payments.")
+        return
+    customer, billing_name = _billing_customer_and_name(doc)
 
     si = frappe.new_doc("Sales Invoice")
     si.update({
@@ -908,10 +917,7 @@ def _create_billing_drafts_from_encounter(doc):
 
 
 	# -------------------------------------------------
-    # sr_kit_total_price   = ENTERED price (Encounter)
-    # sr_item_total_price  = ACTUAL price (Item Price)
-    # -------------------------------------------------
-    actual_total_price = 0.0     # From Item Price (Standard Selling)
+    # The kit total uses the entered price. Selling rates are already fetched above.
     entered_total_price = 0.0    # From Encounter (Agent-entered)
 
     kit_name = None
@@ -923,16 +929,9 @@ def _create_billing_drafts_from_encounter(doc):
         # Entered (discounted) rate from Encounter
         entered_rate = flt(it.sr_item_rate or 0)
 
-        # Actual selling rate from Item Price
-        actual_rate = _get_item_selling_rate(
-            item_code=item_code,
-            price_list="Standard Selling",
-        )
-
         if _is_non_kit_item(item_code):
             continue
 
-        actual_total_price += qty * actual_rate
         entered_total_price += qty * entered_rate
 
         # First kit-billable item defines Kit Name
@@ -950,11 +949,6 @@ def _create_billing_drafts_from_encounter(doc):
     if si_meta.has_field("sr_kit_total_price"):
         setattr(si, "sr_kit_total_price", entered_total_price)
 
-    # Actual price (Item Price)
-    # if si_meta.has_field("sr_item_total_price"):
-    #     setattr(si, "sr_item_total_price", actual_total_price)
-
-
     from sriaas_clinic.api.billing_address import set_encounter_invoice_address
 
     set_encounter_invoice_address(doc, si)
@@ -968,91 +962,59 @@ def _create_billing_drafts_from_encounter(doc):
     si.calculate_taxes_and_totals()
     _sanitize_si_warehouses(si, doc.company)
 
-    # --- NEW: compute advance summary from enc_multi_payments child table ---
-    multi_rows = getattr(doc, "enc_multi_payments", []) or []
-    total_advance = 0.0
-    mop_list = []
-    for m in multi_rows:
-        try:
-            amt = flt(getattr(m, "mmp_paid_amount", 0) or 0)
-        except Exception:
-            amt = flt((m.get("mmp_paid_amount") if isinstance(m, dict) else getattr(m, "mmp_paid_amount", 0)) or 0)
-        if amt > 0:
-            total_advance += amt
-            # collect mode of payment strings (skip empty)
-            mop_val = (getattr(m, "mmp_mode_of_payment", None) if not isinstance(m, dict) else m.get("mmp_mode_of_payment")) or None
-            if mop_val:
-                mop_list.append(str(mop_val).strip())
-
-    # Final guard on warehouses
+    # Recheck each distinct warehouse once before insert.
+    invalid = {wh for wh in {r.warehouse for r in si.items if r.warehouse}
+               if not _valid_warehouse(wh, doc.company)}
     for r in si.items:
-        if r.warehouse and not _valid_warehouse(r.warehouse, doc.company):
+        if r.warehouse in invalid:
             r.warehouse = None
 
     si.flags.ignore_permissions = True
     si.insert(ignore_permissions=True)  # KEEP DRAFT
 
-    # --- CREATE DRAFT PAYMENT ENTRY PER enc_multi_payments ROW (one PE per row) ---
     pe_names = []
+    expected_links = {}
     patient_name = billing_name or doc.get("patient_name") or doc.get("patient")
+    for row in paid_rows:
+        row_name = row.get("name")
+        if not row_name or row_name in expected_links:
+            frappe.throw("Each paid row must have its own saved payment row ID.")
+        amount = flt(row.get("mmp_paid_amount"))
+        pe_name = _create_draft_payment_entry(
+            doc, customer, row.get("mmp_mode_of_payment"), amount, si.name,
+            reference_no=row.get("mmp_reference_no"),
+            reference_date=row.get("mmp_reference_date"),
+            order_source=doc.get(F_SOURCE),
+            encounter_place=doc.get(F_ENCOUNTER_PLACE),
+            sales_type=doc.get(F_SALES_TYPE),
+            delivery_type=doc.get(F_DELIVERY_TYPE),
+            billing_name=billing_name,
+        )
+        if not pe_name:
+            frappe.throw("Payment Entry creation failed. Review the encounter payments.")
+        if patient_name:
+            frappe.db.set_value("Payment Entry", pe_name, "party_name", patient_name, update_modified=False)
 
-    for m in multi_rows:
-        try:
-            m_amt = flt(getattr(m, "mmp_paid_amount", 0) or 0)
-            if m_amt <= 0:
-                continue
-            # prefer row-level mop, fallback to None (no doc-level mop)
-            m_mop = getattr(m, "mmp_mode_of_payment", None) or None
+        posting_date = frappe.db.get_value("Payment Entry", pe_name, "posting_date")
+        if not posting_date:
+            frappe.throw("The new Payment Entry is missing its posting date.")
+        values = {"mmp_payment_entry": pe_name, "mmp_posting_date": posting_date}
+        frappe.db.set_value("SR Multi Mode Payment", row_name, values, update_modified=False)
+        _sync_payment_orchestrator_billing_result(row, si.name, pe_name, amount)
+        expected_links[row_name] = pe_name
+        pe_names.append(pe_name)
+        row.update(values)
 
-            # row-level reference fields (if present)
-            m_ref_no = getattr(m, "mmp_reference_no", None) or (m.get("mmp_reference_no") if isinstance(m, dict) else None)
-            m_ref_date = getattr(m, "mmp_reference_date", None) or (m.get("mmp_reference_date") if isinstance(m, dict) else None)
-
-            pe_name = _create_draft_payment_entry(
-                doc,
-                customer,
-                m_mop,
-                m_amt,
-                si.name,
-                reference_no=m_ref_no,
-                reference_date=m_ref_date,
-                order_source=doc.get(F_SOURCE),
-                encounter_place=doc.get(F_ENCOUNTER_PLACE),
-                sales_type=doc.get(F_SALES_TYPE),
-                delivery_type=doc.get(F_DELIVERY_TYPE),
-                billing_name=billing_name,
-            )
-
-            if not pe_name:
-                continue
-
-            # ensure readable party_name on the PE
-            try:
-                if patient_name:
-                    frappe.db.set_value("Payment Entry", pe_name, "party_name", patient_name, update_modified=False)
-            except Exception:
-                # non-fatal
-                pass
-
-            pe_names.append(pe_name)
-
-            # record created PE back on the child row (SR Multi Mode Payment)
-            try:
-                # m.name should be the child row name (frappe child doc)
-                frappe.db.set_value("SR Multi Mode Payment", m.name, {
-                    "mmp_payment_entry": pe_name,
-                    "mmp_posting_date": frappe.db.get_value("Payment Entry", pe_name, "posting_date")
-                }, update_modified=False)
-                _sync_payment_orchestrator_billing_result(m, si.name, pe_name, m_amt)
-            except Exception:
-                frappe.log_error(frappe.get_traceback(),
-                                 f"Failed linking PE {pe_name} back to encounter child row {getattr(m,'name', '<no-name>')}")
-        except Exception:
-            frappe.log_error(frappe.get_traceback(), "Failed creating PE from encounter multi payment row")
-
-    # commit DB changes if any PEs created
-    if pe_names:
-        frappe.db.commit()
+    if expected_links:
+        # set_value can silently affect zero rows. Verify all links in one read.
+        links = frappe.get_all(
+            "SR Multi Mode Payment",
+            filters={"parent": doc.name, "parenttype": "Patient Encounter",
+                     "parentfield": "enc_multi_payments", "name": ["in", list(expected_links)]},
+            fields=["name", "mmp_payment_entry"], order_by=None, limit_page_length=0,
+        )
+        if {link.name: link.mmp_payment_entry for link in links} != expected_links:
+            frappe.throw("Could not verify all encounter payment links. Reload and review the payments.")
 
     # Back-links on Encounter, if fields exist
     if hasattr(doc, "sales_invoice"):

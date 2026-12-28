@@ -41,3 +41,35 @@ class EncounterBillingTests(TestCase):
         self.assertEqual(payment.paid_from, "Receivable")
         self.assertEqual(payment.paid_to, "Cash")
         self.assertEqual(payment.intended_sales_invoice, "INV")
+
+    def test_single_draft_lookup_includes_legacy_and_structured_links(self):
+        with patch.object(frappe, "get_meta") as meta, patch.object(frappe, "db", MagicMock()) as db:
+            db.sql.return_value = [("INV",)]
+            for present in (False, True):
+                meta.return_value.has_field.return_value = present
+                self.assertTrue(handlers._has_encounter_invoice("ENC.1"))
+                query, params = db.sql.call_args.args
+                self.assertIn("docstatus = 0", query)
+                self.assertEqual("source_encounter" in query, present)
+                self.assertIn("remarks REGEXP", query)
+                self.assertNotIn("ENC.1", query)
+                self.assertIn(r"ENC\.1", params["pattern"])
+            self.assertEqual(db.sql.call_count, 2)
+
+    def test_legacy_marker_requires_complete_identifier(self):
+        import re
+        with patch.object(frappe, "get_meta"), patch.object(frappe, "db", MagicMock()) as db:
+            db.sql.return_value = []
+            self.assertFalse(handlers._has_encounter_invoice("ENC-1"))
+            pattern = db.sql.call_args.args[1]["pattern"].replace("[:alnum:]", "a-zA-Z0-9")
+            for suffix in ("1", "-A", "_2"):
+                self.assertIsNone(re.search(pattern, "Patient Encounter: ENC-1" + suffix))
+            self.assertTrue(re.search(pattern, "Created from Patient Encounter: ENC-1"))
+
+    def test_repeated_invoice_rows_reuse_warehouse_and_stock_checks(self):
+        rows = [frappe._dict(item_code="SKU", warehouse="WH") for _ in range(10)]
+        with patch.object(handlers, "_valid_warehouse", return_value=True) as valid, \
+             patch.object(handlers, "_is_stock_item", return_value=True) as stock:
+            handlers._sanitize_si_warehouses(MagicMock(items=rows), "Clinic")
+            valid.assert_called_once_with("WH", "Clinic")
+            stock.assert_called_once_with("SKU")

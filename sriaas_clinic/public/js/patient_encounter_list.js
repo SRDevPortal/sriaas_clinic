@@ -25,6 +25,24 @@
             listview.__sr_new_doc_patch_installed = true;
 
             listview.page.add_inner_button(
+                __("Search by Exact Encounter ID"),
+                () => frappe.prompt(
+                    { fieldname: "encounter_id", fieldtype: "Data", label: __("Encounter ID"), reqd: 1 },
+                    ({ encounter_id }) => {
+                        const id = (encounter_id || "").trim();
+                        if (id) {
+                            // Standard Data filters convert equality to a contains search.
+                            frappe.route_options = { sr_pe_id: id };
+                            frappe.set_route("query-report", "Patient Encounter Operations");
+                        }
+                    },
+                    __("Search by Exact Encounter ID"),
+                    __("Search")
+                ),
+                __("View")
+            );
+
+            listview.page.add_inner_button(
                 __("Optimized Operations"),
                 () => frappe.set_route("query-report", "Patient Encounter Operations"),
                 __("View")

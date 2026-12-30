@@ -11,6 +11,7 @@ from typing import Optional, List, Dict, Any
 import frappe
 from frappe.utils import flt, nowdate
 from erpnext.accounts.party import get_party_account
+from sriaas_clinic.api.encounter_flow import submit_timing
 
 # ---------------- CONFIG (matches your schema) ----------------
 
@@ -798,9 +799,10 @@ def create_billing_on_submit(doc, method):
     """Run on Patient Encounter submit and create DRAFT SI (+ DRAFT PE if advance)."""
     if doc.docstatus != 1:
         return
-    if not _uses_draft_invoice_flow(doc):
-        return
-    _create_billing_drafts_from_encounter(doc)
+    if _uses_draft_invoice_flow(doc):
+        submit_timing.advance(doc, "invoice_lookup")
+        _create_billing_drafts_from_encounter(doc)
+    submit_timing.advance(doc, "post_billing")
 
 
 def _has_encounter_invoice(encounter_name):
@@ -831,6 +833,7 @@ def _create_billing_drafts_from_encounter(doc):
             frappe.throw("An invoice already exists with unlinked encounter payments. Reconcile it before submitting.")
         return
 
+    submit_timing.advance(doc, "invoice_prepare")
     validate_billing_payments(paid_rows)
     item_rows = _find_item_rows(doc)
     if not item_rows:
@@ -970,7 +973,9 @@ def _create_billing_drafts_from_encounter(doc):
             r.warehouse = None
 
     si.flags.ignore_permissions = True
+    submit_timing.advance(doc, "invoice_insert")
     si.insert(ignore_permissions=True)  # KEEP DRAFT
+    submit_timing.advance(doc, "payments")
 
     pe_names = []
     expected_links = {}
@@ -1016,6 +1021,7 @@ def _create_billing_drafts_from_encounter(doc):
         if {link.name: link.mmp_payment_entry for link in links} != expected_links:
             frappe.throw("Could not verify all encounter payment links. Reload and review the payments.")
 
+    submit_timing.advance(doc, "billing_links")
     # Back-links on Encounter, if fields exist
     if hasattr(doc, "sales_invoice"):
         doc.db_set("sales_invoice", si.name, update_modified=False)

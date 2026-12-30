@@ -122,6 +122,7 @@ doc_events = {
     },
     "Patient Encounter": {
         "before_validate": [
+            "sriaas_clinic.api.encounter_flow.submit_timing.start",
             "sriaas_clinic.api.patient_encounter_phone.sync_normalized_mobile",
         ],
         "validate": [
@@ -148,6 +149,7 @@ doc_events = {
         "before_submit": [
             "sriaas_clinic.api.billing_address.validate_encounter",
             "sriaas_clinic.api.encounter_flow.handlers.validate_required_before_submit",
+            "sriaas_clinic.api.encounter_flow.submit_timing.validated",
         ],
         "on_submit": [
             "sriaas_clinic.api.encounter_flow.handlers.create_billing_on_submit",

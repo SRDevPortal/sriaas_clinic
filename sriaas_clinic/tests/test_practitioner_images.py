@@ -7,7 +7,7 @@ from sriaas_clinic.api.s3 import upload, delete, practitioner_images as images, 
 
 class PractitionerImageTests(unittest.TestCase):
     def setUp(self):
-        self.conf = patch.object(frappe, "conf", {"aws_s3_bucket": "sriaas-frappe-test", "aws_s3_region": "ap-south-1"})
+        self.conf = patch.object(frappe, "conf", {"aws_s3_prefix": "test", "aws_s3_bucket": "sriaas-frappe-test", "aws_s3_region": "ap-south-1"})
         self.conf.start()
         self.addCleanup(self.conf.stop)
         session = patch.object(frappe, "session", SimpleNamespace(user="Administrator"))
@@ -41,12 +41,14 @@ class PractitionerImageTests(unittest.TestCase):
             local.flush()
             for field in ("image", "certificate"):
                 client = MagicMock()
+                client.head_object.return_value = {"ContentLength": 4}
                 with patch.object(upload, "get_s3_client", return_value=client), patch.object(upload, "get_bucket", return_value="private-bucket"), patch.object(upload, "_get_company_abbr", return_value="test"), patch.object(upload, "get_file_path", return_value=local.name), patch.object(upload, "get_logger"):
                     key = upload.upload_file_to_s3(self.doc(field))
                 params = client.put_object.call_args.kwargs
                 if field == "image":
                     self.assertEqual(params["Bucket"], "sriaas-frappe-test")
-                    self.assertEqual(key, "doctor/unique_portrait.jpg")
+                    self.assertEqual(key, "test/doctor/unique_portrait.jpg")
+                    self.assertEqual(images.public_image_key(images.image_url(key)), key)
                 else:
                     self.assertEqual(params["Bucket"], "private-bucket")
                     self.assertTrue(key.startswith("test/healthcare-practitioner/"))
@@ -62,8 +64,9 @@ class PractitionerImageTests(unittest.TestCase):
         doc = self.doc()
         doc.is_folder = False
         doc.db_set = MagicMock()
-        with patch.object(file_hooks, "is_s3_enabled", return_value=True), patch.object(file_hooks, "get_file_path", return_value="/missing"), patch.object(file_hooks, "upload_file_to_s3", return_value="doctor/test.jpg"):
+        with tempfile.NamedTemporaryFile() as local, patch.object(file_hooks, "_cleanup_after_commit") as cleanup, patch.object(file_hooks, "is_s3_enabled", return_value=True), patch.object(file_hooks, "get_file_path", return_value=local.name), patch.object(file_hooks, "upload_file_to_s3", return_value="doctor/test.jpg"):
             file_hooks.handle_file_after_insert(doc)
+        cleanup.assert_called_once()
         doc.db_set.assert_called_once_with({"file_url": images.image_url("doctor/test.jpg"), "is_private": 0}, update_modified=False)
 
     def test_trash_preserves_bucket_in_url(self):

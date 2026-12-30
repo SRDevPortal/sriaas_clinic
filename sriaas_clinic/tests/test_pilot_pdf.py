@@ -11,9 +11,9 @@ class PilotPDFTests(unittest.TestCase):
     def setUp(self):
         self.stack = __import__('contextlib').ExitStack()
         self.addCleanup(self.stack.close)
-        self.stack.enter_context(patch.object(frappe.local, 'site', 'privacy-pilot.local', create=True))
-        self.stack.enter_context(patch.object(frappe.local, 'conf', frappe._dict(privacy_shield_desk_enabled=True, clinic_pdf_pilot_enabled=True), create=True))
-        self.stack.enter_context(patch.object(frappe.local, 'form_dict', frappe._dict(doctype='Sales Invoice', name='TEST'), create=True))
+        self.stack.enter_context(patch.object(frappe.local, 'site', 'privacy-pilot.local', create=not hasattr(frappe.local, 'site')))
+        self.stack.enter_context(patch.object(frappe.local, 'conf', frappe._dict(privacy_shield_desk_enabled=True, clinic_pdf_pilot_enabled=True), create=not hasattr(frappe.local, 'conf')))
+        self.stack.enter_context(patch.object(frappe.local, 'form_dict', frappe._dict(doctype='Sales Invoice', name='TEST'), create=not hasattr(frappe.local, 'form_dict')))
 
     def test_other_generator_is_untouched(self):
         with patch.object(pilot, 'require_access') as guard:

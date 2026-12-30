@@ -4,7 +4,8 @@ from unittest.mock import MagicMock, patch
 
 import frappe
 
-from sriaas_clinic.api.encounter_flow import handlers
+from sriaas_clinic.api.encounter_flow import handlers, submit_timing
+from sriaas_clinic.maintenance import invoice_index
 from sriaas_clinic.patches.v15_0 import add_encounter_invoice_index as migration
 
 
@@ -117,6 +118,19 @@ class BillingTransactionTests(TestCase):
         self.submit()
         self.si.insert.assert_not_called()
 
+    def test_billing_timings_preserve_payment_creation(self):
+        self.doc.flags = frappe._dict(sr_submit_timing=submit_timing.SubmitTiming())
+        submit_timing.validated(self.doc)
+        self.submit()
+        self.si.insert.assert_called_once()
+        self.assertEqual(self.pay.call_count, 2)
+        timer = self.doc.flags.sr_submit_timing
+        self.assertEqual(timer.stage, "post_billing")
+        self.assertEqual(list(timer.times), [
+            "validation", "document_and_hooks", "invoice_lookup", "invoice_prepare",
+            "invoice_insert", "payments", "billing_links",
+        ])
+
     def test_no_advance_still_creates_invoice_only(self):
         self.doc.enc_multi_payments = []
         self.submit()
@@ -128,7 +142,10 @@ class BillingTransactionTests(TestCase):
 class InvoiceIndexTests(TestCase):
     def test_equivalent_prefix_and_missing_link_skip_ddl(self):
         with patch.object(frappe, "db", MagicMock(db_type="mariadb")) as db:
-            db.sql.return_value = [("existing", "docstatus,source_encounter")]
+            db.sql.return_value = [
+                frappe._dict(Key_name="existing", Index_type="BTREE", Seq_in_index=i, Column_name=field)
+                for i, field in enumerate(("docstatus", "source_encounter", "name"), 1)
+            ]
             migration.execute()
             db.has_column.return_value = False
             db.sql.return_value = []
@@ -137,7 +154,37 @@ class InvoiceIndexTests(TestCase):
 
     def test_conflicting_name_stops_migration(self):
         with patch.object(frappe, "db", MagicMock(db_type="mariadb")) as db:
-            db.sql.return_value = [(migration.INDEX, "patient,docstatus")]
+            db.sql.return_value = [frappe._dict(Key_name=invoice_index.INDEX, Index_type="BTREE",
+                                               Seq_in_index=1, Column_name="patient")]
             with self.assertRaises(RuntimeError):
                 migration.execute()
+            db.sql_ddl.assert_not_called()
+
+    def test_explicit_review_and_online_install_verify_result(self):
+        with patch.object(frappe, "db", MagicMock(db_type="mariadb")) as db:
+            rows = [frappe._dict(Key_name=invoice_index.INDEX, Index_type="BTREE", Seq_in_index=i, Column_name=field)
+                    for i, field in enumerate(("docstatus", "source_encounter"), 1)]
+            db.sql.side_effect = [[], [], rows, rows]
+            self.assertEqual(invoice_index.review()["status"], "missing")
+            with self.assertRaises(ValueError):
+                invoice_index.review("false")
+            db.sql_ddl.assert_not_called()
+            self.assertEqual(invoice_index.review(True)["status"], "added")
+            self.assertEqual(invoice_index.review(True)["status"], "covered")
+            db.sql_ddl.assert_called_once()
+            self.assertIn("ALGORITHM=INPLACE, LOCK=NONE", db.sql_ddl.call_args.args[0])
+
+    def test_unusable_or_missing_link_is_never_applied(self):
+        with patch.object(frappe, "db", MagicMock(db_type="mariadb")) as db:
+            db.has_column.return_value = False
+            with self.assertRaises(RuntimeError):
+                invoice_index.review(True)
+            db.has_column.return_value = True
+            for invalid in ({"Ignored": "YES"}, {"Sub_part": 4}):
+                db.sql.return_value = [
+                    frappe._dict(Key_name=invoice_index.INDEX, Index_type="BTREE", Seq_in_index=i,
+                                 Column_name=field, **invalid)
+                    for i, field in enumerate(("docstatus", "source_encounter"), 1)]
+                with self.assertRaises(RuntimeError):
+                    invoice_index.review(True)
             db.sql_ddl.assert_not_called()
